@@ -10,6 +10,6 @@ TG_CHAT_ID
 
 GH_PAT
 
-<img width="566" height="181" alt="2026-12-14_22-16" src="https://github.com/user-attachments/assets/986baf82-64a1-46d4-8eb8-11742410e4c7" />
+__client=;__client_uat=;__client_uat_ourI1HP2=;
 
 名称=值 的格式用 ; 隔开拼成一行：
