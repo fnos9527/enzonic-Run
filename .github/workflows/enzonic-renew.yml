@@ -1,0 +1,146 @@
+name: Enzonic Bot Renew
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"   # 每 6 小时检查一次（UTC）
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write             # 删除旧的运行记录
+
+concurrency:
+  group: enzonic-renew
+  cancel-in-progress: false
+
+env:
+  SOCKS_PORT: "1080"
+  PROXY_DIR: /tmp/proxy
+  COOKIE_OUT: /tmp/enzonic_cookies.json
+  TZ_NAME: Asia/Shanghai
+  RENEW_THRESHOLD_DAYS: "4"
+
+jobs:
+  renew:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # ---------------------------------------------------------------- proxy
+      - name: Setup optional VLESS node
+        id: proxy
+        env:
+          NODE_LINK: ${{ secrets.NODE_LINK }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -z "$NODE_LINK" ]; then
+            echo "未设置 NODE_LINK，浏览器直连"
+            echo "server=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          python scripts/gen_proxy_config.py
+          CORE=$(grep '^core=' "$GITHUB_OUTPUT" | tail -n1 | cut -d= -f2)
+          mkdir -p "$PROXY_DIR" && cd "$PROXY_DIR"
+
+          if [ "$CORE" = "xray" ]; then
+            if ! command -v xray >/dev/null; then
+              curl -fsSL -o xray.zip https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
+              unzip -oq xray.zip xray && chmod +x xray
+            fi
+            nohup ./xray run -c xray.json > core.log 2>&1 &
+          else
+            if ! command -v sing-box >/dev/null; then
+              VER=$(gh api repos/SagerNet/sing-box/releases/latest -q .tag_name | sed 's/^v//')
+              curl -fsSL -o sb.tar.gz "https://github.com/SagerNet/sing-box/releases/download/v${VER}/sing-box-${VER}-linux-amd64.tar.gz"
+              tar -xzf sb.tar.gz --strip-components=1 "sing-box-${VER}-linux-amd64/sing-box"
+              chmod +x sing-box
+            fi
+            ./sing-box check -c sing-box.json
+            nohup ./sing-box run -c sing-box.json > core.log 2>&1 &
+          fi
+          echo "core=$CORE 已启动 (pid $!)"
+
+          # 检测代理是否可用
+          for i in $(seq 1 10); do
+            sleep 2
+            if curl -fsS --max-time 10 --socks5-hostname 127.0.0.1:${SOCKS_PORT} https://www.cloudflare.com/cdn-cgi/trace -o /tmp/trace.txt; then
+              echo "代理可用，出口 IP: $(grep '^ip=' /tmp/trace.txt | cut -d= -f2)"
+              echo "server=socks5://127.0.0.1:${SOCKS_PORT}" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo "::warning::代理不可用，改为直连"
+          cat core.log || true
+          echo "server=" >> "$GITHUB_OUTPUT"
+
+      # -------------------------------------------------------------- browser
+      - name: Install Playwright
+        run: |
+          pip install -q playwright
+          python -m playwright install --with-deps chromium
+
+      - name: Renew bot
+        id: renew
+        env:
+          ENZONIC_URL: ${{ vars.ENZONIC_URL }}
+          ENZONIC_COOKIE: ${{ secrets.ENZONIC_COOKIE }}
+          PROXY_SERVER: ${{ steps.proxy.outputs.server }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SHOT_DIR: screenshots
+        run: python scripts/renew.py
+
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots
+          path: screenshots/
+          retention-days: 7
+          if-no-files-found: ignore
+
+      # ------------------------------------------------------- cookie 回写
+      - name: Save latest cookie to secret
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::未设置 GH_PAT，无法回写 Cookie"; exit 0
+          fi
+          if [ ! -s "$COOKIE_OUT" ]; then
+            echo "没有新的 Cookie 文件，跳过"; exit 0
+          fi
+          gh secret set ENZONIC_COOKIE --repo "${{ github.repository }}" < "$COOKIE_OUT"
+          echo "ENZONIC_COOKIE 已更新"
+          rm -f "$COOKIE_OUT"
+
+      # ---------------------------------------------------------- cleanup
+      - name: Cleanup proxy
+        if: always()
+        run: |
+          pkill -9 -f sing-box || true
+          pkill -9 -f xray || true
+          rm -rf "$PROXY_DIR" /tmp/trace.txt
+          echo "代理进程已结束，配置已清理"
+
+      - name: Delete old workflow runs
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          WF_ID=$(gh api "repos/$REPO/actions/runs/$RUN_ID" -q .workflow_id)
+          gh api --paginate "repos/$REPO/actions/workflows/$WF_ID/runs?per_page=100" \
+            -q ".workflow_runs[] | select(.id != $RUN_ID) | .id" |
+          while read -r id; do
+            gh api -X DELETE "repos/$REPO/actions/runs/$id" >/dev/null && echo "已删除运行 $id" || true
+          done
