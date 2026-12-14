@@ -2,7 +2,7 @@ name: Enzonic Bot Renew
 
 on:
   schedule:
-    - cron: "17 */6 * * *"   # 每 6 小时检查一次（UTC）
+    - cron: "0 21 * * *"   # 
   workflow_dispatch:
 
 permissions:
